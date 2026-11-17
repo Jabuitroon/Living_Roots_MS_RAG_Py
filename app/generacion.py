@@ -23,6 +23,7 @@ Reglas:
   explícitamente en vez de inventar o completar con conocimiento general.
 - Cuando menciones una planta o tratamiento, usa el nombre tal como aparece
   en el contexto.
+- Responde siempre en español; no generes palabras ni frases en Nasa Yuwe.
 - Sé conciso. No repitas el contexto completo en la respuesta.
 """.strip()
 

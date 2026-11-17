@@ -1,0 +1,8 @@
+version: "1"
+rules:
+  - id: R-CONJUNCTION
+    confidence: hypothesis
+    evidence: "vyte/vite appears 12 times as a Spanish conjunction between aligned symptom terms."
+    source: y
+    target: vyte
+    min_evidence: 2

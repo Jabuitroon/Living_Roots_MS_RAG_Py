@@ -13,26 +13,38 @@ GET /health es solo para el healthcheck del contenedor/orquestador.
 from __future__ import annotations
 
 import time
+import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import AsyncIterator, Literal
 
+import asyncpg
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, model_validator
 
-from app.carga import close_pool, get_pool
+from app.carga import close_pool, get_glossary_pool, get_pool
 from app.embeddings import embed_query
 from app.generacion import build_augmented_prompt
 from app.indice import hybrid_search
+from app.translation.engine import translate
+from app.translation.glossary import entries_for_request, load_glossary
+from app.translation.normalizer import normalize_surface
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    await get_pool()  # crea el pool al arrancar, no en el primer request
-    yield
-    await close_pool()
+    try:
+        await get_pool()
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, KeyError):
+        logger.exception("PostgreSQL no está disponible; el servicio inicia degradado")
+    try:
+        yield
+    finally:
+        await close_pool()
 
 
 app = FastAPI(title="Living Root — RAG service", lifespan=lifespan)
@@ -64,6 +76,60 @@ class SearchResponse(BaseModel):
     took_ms: int
 
 
+class ChunkRef(BaseModel):
+    herb_id: str = Field(min_length=1, max_length=128)
+    source_type: Literal["HERB_PROFILE", "HERB_SYMPTOM"]
+    source_id: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_profile_source(self) -> "ChunkRef":
+        if self.source_type == "HERB_PROFILE" and self.source_id != self.herb_id:
+            raise ValueError("HERB_PROFILE source_id must equal herb_id")
+        if (
+            self.source_type == "HERB_SYMPTOM"
+            and not self.source_id.startswith(f"{self.herb_id}_")
+        ):
+            raise ValueError("HERB_SYMPTOM source_id must contain herb_id")
+        return self
+
+
+class TranslationRequest(BaseModel):
+    text_es: str = Field(min_length=1, max_length=10_000)
+    chunk_refs: list[ChunkRef] = Field(default_factory=list, max_length=50)
+    allow_derived: bool = True
+
+
+class TranslationSource(BaseModel):
+    kind: Literal["glossary_entry", "term", "rule", "none"]
+    id: str | None
+
+
+class TranslationSegment(BaseModel):
+    es: str
+    nsy: str | None
+    tier: Literal[1, 2, 3]
+    status: Literal["traducido", "conservado_en_español", "no_verificada"]
+    source: TranslationSource
+    evidence: dict | None = None
+
+
+class TranslationCoverage(BaseModel):
+    t1: float
+    t2: float
+    t3: float
+
+
+class TranslationResponse(BaseModel):
+    text_nsy: str
+    text_es: str
+    segments: list[TranslationSegment]
+    coverage: TranslationCoverage
+    glossary_version: str
+    took_ms: int
+    removed_unknown_tokens: int
+    removed_unknown_token_spans: list[dict]
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -92,6 +158,36 @@ async def search(body: SearchRequest) -> SearchResponse:
         prompt=PromptResponse(**prompt),
         took_ms=took_ms,
     )
+
+
+@app.post("/translate", response_model=TranslationResponse)
+async def translate_response(body: TranslationRequest):
+    started_at = time.perf_counter()
+    try:
+        pool = await get_glossary_pool()
+        snapshot = await load_glossary(pool)
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, KeyError):
+        logger.exception("No se pudo cargar el glosario de traducción")
+        return JSONResponse(
+            status_code=503,
+            content={"code": "TRANSLATION_UNAVAILABLE"},
+        )
+
+    chunk_refs = [ref.model_dump() for ref in body.chunk_refs]
+    entries = entries_for_request(snapshot, chunk_refs)
+    known_nasa = [entry.nsy for entry in snapshot.entries + snapshot.treatments]
+    trusted_entries = list(snapshot.entries + snapshot.treatments)
+    result = translate(
+        normalize_surface(body.text_es),
+        entries,
+        allow_derived=body.allow_derived,
+        trusted_nasa_terms=known_nasa,
+        trusted_entries=trusted_entries,
+        rule_corrections=list(snapshot.rule_corrections),
+        version_entries=list(snapshot.entries + snapshot.treatments),
+    )
+    result["took_ms"] = int((time.perf_counter() - started_at) * 1000)
+    return TranslationResponse(**result)
 
 
 if __name__ == "__main__":
