@@ -1,5 +1,13 @@
 # Traducción Nasa Yuwe (HU-13)
 
+## Métricas Prometheus
+
+El servicio expone `GET /metrics` para que Prometheus recopile métricas de
+proceso y del endpoint RAG `POST /search`. `livingroots_rag_duration_seconds`
+mide la latencia total y `livingroots_rag_requests_total` cuenta respuestas
+por código HTTP. La etiqueta `cache_hit` se mantiene en `false` porque este
+servicio no tiene caché en el endpoint de búsqueda.
+
 El endpoint `POST /translate` solo lee entradas `VALIDATED` de
 `tbl_glossary_herb`, `tbl_glossary_term` y `tbl_glossary_treatment`. Las
 importaciones del Excel se crean como `DRAFT`; el servicio no escribe en la

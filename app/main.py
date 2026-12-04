@@ -19,9 +19,11 @@ from typing import AsyncIterator, Literal
 
 import asyncpg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from starlette.middleware.base import RequestResponseEndpoint
 
 from app.carga import close_pool, get_glossary_pool, get_pool
 from app.embeddings import embed_query
@@ -48,6 +50,44 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Living Root — RAG service", lifespan=lifespan)
+
+RAG_REQUEST_DURATION = Histogram(
+    "livingroots_rag_duration_seconds",
+    "Latencia total de consulta RAG en segundos",
+    labelnames=["endpoint", "cache_hit"],
+    buckets=[0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 15.0],
+)
+RAG_REQUESTS_TOTAL = Counter(
+    "livingroots_rag_requests_total",
+    "Total de consultas RAG atendidas",
+    labelnames=["endpoint", "cache_hit", "status"],
+)
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.middleware("http")
+async def measure_rag_request(
+    request: Request, call_next: RequestResponseEndpoint
+) -> Response:
+    if request.method != "POST" or request.url.path != "/search":
+        return await call_next(request)
+
+    started_at = time.perf_counter()
+    status = "500"
+    try:
+        response = await call_next(request)
+        status = str(response.status_code)
+        return response
+    finally:
+        elapsed = time.perf_counter() - started_at
+        RAG_REQUEST_DURATION.labels(endpoint="/search", cache_hit="false").observe(elapsed)
+        RAG_REQUESTS_TOTAL.labels(
+            endpoint="/search", cache_hit="false", status=status
+        ).inc()
 
 
 class SearchRequest(BaseModel):
